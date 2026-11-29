@@ -483,7 +483,7 @@ def _act_our_restart(
 
     first_touch = _restart_update(context, store, is_kickoff=is_kickoff)
     origin = store.restart_origin
-    pass_target = _restart_pass_target(context, store)
+    pass_target = _restart_pass_target(context, store, is_kickoff=is_kickoff)
 
     # The taker is whoever is closest to the official spot; that is also the
     # robot the kickoff/set-play formation brings to the ball.
@@ -493,7 +493,9 @@ def _act_our_restart(
 
     if not first_touch:
         if taker is not None:
-            _restart_taker_action(context, taker, store)
+            _restart_taker_action(
+                context, taker, store, pass_target=pass_target,
+            )
             rest = [p for p in players if p is not taker]
         else:
             rest = list(players)
@@ -602,7 +604,7 @@ def _reset_restart(store) -> None:
 
 
 def _restart_pass_target(
-    context: Context, store,
+    context: Context, store, *, is_kickoff: bool = False,
 ) -> tuple[float, float]:
     """Return the layoff receiving point, well beyond the 0.5 m rule.
 
@@ -610,6 +612,12 @@ def _restart_pass_target(
     across the field by a full metre-scale distance, so the receiver is far
     outside the 0.5 m circle around the restart spot and the pass never travels
     toward our own goal (G-04).
+
+    During our kickoff the receiver must also stay in our own half and outside
+    the centre circle until the referee confirms the kickoff (P-01/P-02). A lead
+    point past the halfway line would send a teammate across it before ball_free,
+    which is an ``illegalPosition`` penalty worth 30 s, so the point is pulled
+    back to our side and pushed clear of the circle.
     """
     ball = context.ball
     if ball is None:
@@ -629,7 +637,44 @@ def _restart_pass_target(
     tx = max(origin[0], min(origin[0] + RESTART_PASS_DIST_M, half_length - 0.5))
     ty = origin[1] + lateral
     ty = max(-half_width + 0.5, min(half_width - 0.5, ty))
+
+    if is_kickoff:
+        tx, ty = _clamp_to_own_half(
+            context, tx, ty, origin, clear_circle=True,
+        )
     return (tx, ty)
+
+
+def _clamp_to_own_half(
+    context: Context,
+    tx: float,
+    ty: float,
+    origin: tuple[float, float],
+    *,
+    clear_circle: bool,
+) -> tuple[float, float]:
+    """Pull a target point into our own half and clear of the centre circle.
+
+    Used while our own kickoff is not yet confirmed: a teammate may not cross
+    the halfway line or enter the centre circle before the referee frees the
+    ball (P-01/P-02). The point is mirrored to our side first, then pushed
+    radially out of the circle so the receiver is legal as well as useful.
+    """
+    half_width = context.field.width / 2.0
+    tx = min(tx, -RESTART_KICKOFF_HALF_MARGIN_M)
+    ty = max(-half_width + 0.5, min(half_width - 0.5, ty))
+    if not clear_circle:
+        return (tx, ty)
+
+    radius = context.field.circle_radius + CIRCLE_MARGIN_M
+    dx, dy = tx - origin[0], ty - origin[1]
+    span = math.hypot(dx, dy)
+    if span >= radius:
+        return (tx, ty)
+    # Push straight out from the kickoff mark; the point is already in our half,
+    # so the radial exit keeps it there.
+    ux, uy = (dx / span, dy / span) if span > 1e-6 else (-1.0, 0.0)
+    return (origin[0] + ux * radius, origin[1] + uy * radius)
 
 
 def _select_restart_receiver(
@@ -676,13 +721,21 @@ def _restart_wait_points(
 
 
 def _restart_taker_action(
-    context: Context, taker: Player, store,
+    context: Context,
+    taker: Player,
+    store,
+    *,
+    pass_target: tuple[float, float] | None = None,
 ) -> None:
     """Hold the taker short of the ball and play the layoff pass.
 
     The taker stops behind the ball so it cannot shove it off the official spot
     before the restart, and the kick direction aims at the receiver instead of
     the goal, so the first touch can never be a shot that wastes the restart.
+
+    ``pass_target`` is the same point the receiver is sent to. Recomputing it
+    here would ignore the kickoff constraint and aim at a spot across the
+    halfway line, which is exactly what P-02 forbids before ball_free.
     """
     pose = taker.pose
     if pose is None:
@@ -690,7 +743,7 @@ def _restart_taker_action(
         return
 
     ball = context.ball
-    target = _restart_pass_target(context, store)
+    target = pass_target if pass_target is not None else _restart_pass_target(context, store)
     if ball is not None and dist(pose.x, pose.y, ball.x, ball.y) > KICK_ENTER_M:
         # Out of kick range: park just behind the ball on the pass line. The
         # staging point has to be clamped inside the field, because a corner or

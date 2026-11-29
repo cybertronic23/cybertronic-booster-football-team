@@ -22,6 +22,13 @@ KICK_POWER_MAX = 10.0
 KICK_POWER_DEFAULT = 5.0
 KICK_POWER_BACKFIELD = 5.0
 
+# Kicks taken from far out are deliberately softer. A 7 m half-field shot at
+# full power leaves the field on a small aiming error, and every miss hands the
+# opponent a throw-in. Shorter kicks keep the ball in play and let the attacker
+# stay on the ball instead of watching it cross the touchline.
+KICK_POWER_LONG_RANGE = 3.6      # Power used beyond KICK_LONG_RANGE_M
+KICK_LONG_RANGE_M = 7.5          # Ball-to-goal distance treated as long range (m)
+
 # Kick power for the layoff pass that opens our restart. Deliberately softer
 # than a shot so the ball reaches the receiver instead of running away.
 KICK_POWER_RESTART_PASS = 3.0
@@ -116,6 +123,11 @@ RESTART_CLEAR_M = 1.2               # Non-taker waiting distance from the ball (
 RESTART_HOLD_BACK_M = 0.4           # Taker approach point behind the ball (m)
 RESTART_HOLD_MARGIN_M = 0.3         # Field margin for that approach point (m)
 RESTART_TOUCH_DETECT_M = 0.15       # Ball movement counted as the first touch (m)
+
+# Our kickoff keeps every non-taker behind the halfway line until the referee
+# frees the ball (P-01/P-02). This margin keeps the receiver clearly on our side
+# instead of exactly on the line.
+RESTART_KICKOFF_HALF_MARGIN_M = 0.5
 
 # Opponent restarts. Retreat well past the 1.45 m limit (P-04) and outside the
 # 3 m no-activity radius (M-05), so waiting robots are legal on both counts.

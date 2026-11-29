@@ -263,13 +263,25 @@ class Player:
 
         aim = self.aim_point()
         kick_direction = angle_to(ball.x, ball.y, *aim)
-        kick_power = (
-            KICK_POWER_BACKFIELD if self._in_backfield()
-            else KICK_POWER_DEFAULT
-        )
+        kick_power = self._kick_power_for(ball, aim)
 
         self._draw_kick_target(aim)
         return kick_direction, kick_power
+
+    def _kick_power_for(
+        self, ball, aim: tuple[float, float],
+    ) -> float:
+        """Return a kick power that keeps a long-range shot inside the field.
+
+        A full-power kick from our own half leaves the field on a small aiming
+        error, and every miss hands the opponent a throw-in. Beyond
+        ``KICK_LONG_RANGE_M`` the power drops to ``KICK_POWER_LONG_RANGE`` so the
+        ball still travels toward the goal but stays recoverable.
+        """
+        base = KICK_POWER_BACKFIELD if self._in_backfield() else KICK_POWER_DEFAULT
+        if dist(ball.x, ball.y, *aim) >= KICK_LONG_RANGE_M:
+            return min(base, KICK_POWER_LONG_RANGE)
+        return base
 
     def aim_point(self) -> tuple[float, float]:
         """Return the clearest point on the opponent's goal line.
