@@ -473,6 +473,44 @@ class Player:
             return False
 
         tx, ty = target
+        # Restart restrictions apply to the whole commanded segment, including
+        # planner fallbacks. Never rely on the ordinary 0.5 m ball obstacle.
+        ctx = self.context
+        exclusion = None
+        if ctx is not None and ctx.ball is not None and ctx.game is not None:
+            from .main import get_phase, Phase
+            phase = get_phase(ctx)
+            if phase in (Phase.OPP_SET_PLAY, Phase.OPP_KICKOFF):
+                radius = OPP_SET_PLAY_CLEARANCE_M + CIRCLE_MARGIN_M
+                if phase == Phase.OPP_KICKOFF:
+                    radius = max(radius, ctx.field.circle_radius + CIRCLE_MARGIN_M)
+                exclusion = (ctx.ball.x, ctx.ball.y, radius)
+            elif phase == Phase.OUR_KICKOFF and avoid_ball:
+                exclusion = (0.0, 0.0, ctx.field.circle_radius + CIRCLE_MARGIN_M)
+        if exclusion is not None:
+            cx, cy, radius = exclusion
+            rx, ry = pose.x - cx, pose.y - cy
+            separation = math.hypot(rx, ry)
+            if separation < radius:
+                # Leave radially; do not let A* or another obstacle send us
+                # sideways or farther into the restricted area.
+                if separation < 1e-6:
+                    rx, ry, separation = -1.0, 0.0, 1.0
+                ux, uy = rx / separation, ry / separation
+                exit_x, exit_y = clamp_inside_field(
+                    ctx, cx + ux * radius, cy + uy * radius,
+                    margin=GLOBAL_FIELD_MARGIN_M,
+                )
+                if math.hypot(exit_x-cx, exit_y-cy) < radius:
+                    self.stop()
+                    return False
+                heading_body = math.atan2(uy, ux) - pose.theta
+                self.set_velocity(MAX_LINEAR * math.cos(heading_body),
+                                  MAX_LINEAR * math.sin(heading_body), 0.0)
+                return False
+            if math.hypot(tx-cx, ty-cy) < radius:
+                self.stop()
+                return False
         dx = tx - pose.x
         dy = ty - pose.y
         distance = math.hypot(dx, dy)
@@ -500,6 +538,9 @@ class Player:
                 ball=avoid_ball, robots=avoid_robots,
                 goals=(avoid_ball or avoid_robots),
             )
+            if exclusion is not None:
+                from .utils.obstacles import Obstacle
+                obstacles.append(Obstacle(*exclusion))
             if USE_GLOBAL_PATH_PLANNER:
                 planned_path = plan_global_path(
                     ctx,
@@ -516,6 +557,17 @@ class Player:
                 heading = self._plan_heading(pose, goal_dir, obstacles)
         else:
             heading = goal_dir
+
+        if exclusion is not None:
+            # Check the entire lookahead segment, not just its endpoint.
+            cx, cy, radius = exclusion
+            probe = min(distance, PLAN_LOOKAHEAD)
+            vx, vy = math.cos(heading) * probe, math.sin(heading) * probe
+            t = clamp(((cx-pose.x)*vx + (cy-pose.y)*vy) /
+                      max(vx*vx + vy*vy, 1e-9), 0.0, 1.0)
+            if math.hypot(pose.x+t*vx-cx, pose.y+t*vy-cy) < radius:
+                self.stop()
+                return False
 
         # Visualize the target (green), direct line (gray), planned heading
         # (yellow), and forward lookahead probe (cyan).
@@ -666,6 +718,7 @@ class Player:
         if ctx is None or ball is None or pose is None:
             self.stop()
             return
+        explicit_target = kick_target is not None
         if kick_target is None:
             kick_target = self.aim_point()
 
@@ -677,6 +730,9 @@ class Player:
                 self.stop()
                 return
             kick_direction, kick_power = kick_plan
+            if explicit_target:
+                kick_direction = angle_to(ball.x, ball.y, *kick_target)
+                kick_power = self._kick_power_for(ball, kick_target)
             self.kick(kick_direction, kick_power)
         else:
             self.release_kick()
@@ -691,12 +747,15 @@ class Player:
                 stage = (ball.x, ball.y)
             self.walk_to(stage)
 
-    def guard(self) -> None:
+    def guard(self, on_line: bool = False) -> None:
         """Guard the goal from the ball-to-goal line.
 
         The stance shadows the ball laterally instead of sitting at a fixed
         spot, so side shots are covered. Depth and lateral travel are clamped to
         the goal mouth so the keeper never chases the ball out of position.
+
+        ``on_line`` requests a deep defensive stance inside planner bounds.
+        Restart clearance still applies; no goal-line exemption is assumed.
         """
         ctx = self.context
         pose = self.pose
@@ -721,6 +780,16 @@ class Player:
                     gx - ux * depth,
                     clamp(gy - uy * depth, -GUARD_MAX_LATERAL_M, GUARD_MAX_LATERAL_M),
                 )
+
+        if on_line:
+            # Use a reachable defensive target; walk_to enforces clearance.
+            lateral = 0.0
+            if ball is not None:
+                lateral = (ball.y - gy) * GUARD_LINE_TRACK_M
+            target = (
+                gx + max(GUARD_LINE_OFFSET_M, GLOBAL_FIELD_MARGIN_M),
+                clamp(lateral, -GUARD_LINE_LATERAL_M, GUARD_LINE_LATERAL_M),
+            )
 
         # Face the ball for faster reactions, or the opponent's goal if unseen.
         face = 0.0

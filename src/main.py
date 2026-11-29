@@ -125,6 +125,7 @@ class SoccerSimAgent(SoccerAgentMixin, AgentBase):
         store.cur_phase = None
         store.normal_attacker = None  # Locked normal-play attacker
         store.normal_guard = None     # Locked normal-play guard
+        store.restart_guard = None
         # Restart bookkeeping for our kickoff and our set plays. ``origin`` is
         # the official ball placement, ``kick_at`` records where the ball sat
         # when it first left that spot, which is the taker's first touch, and
@@ -191,7 +192,7 @@ class SoccerSimAgent(SoccerAgentMixin, AgentBase):
             _act_our_restart(context, active, store, is_kickoff=False)
         elif phase == Phase.OPP_SET_PLAY:
             _clear_normal_sticky(store)
-            _act_opp_set_play(context, active)
+            _act_opp_set_play(context, active, store)
         elif phase == Phase.READY:
             _clear_normal_sticky(store)
             _act_ready(context, active)
@@ -387,15 +388,32 @@ def _kickoff_wait_point(
     return (max(-half_l + 0.6, x), lat)
 
 
-def _act_opp_set_play(context: Context, players: list[Player]) -> None:
-    """Retreat from the ball and wait for the official phase to change.
+def _act_opp_set_play(context: Context, players: list[Player], store) -> None:
+    """Keep a keeper on the goal line, retreat everyone else, and never touch.
 
     A player already outside the referee's 1.45 m line may hold, but waiting at
     that line risks a touch inside it once positioning error is added, so it
     keeps backing off to OPP_SET_PLAY_HOLD_M. Players still inside retreat
     straight out along the ball-to-player ray, which is the shortest legal exit.
+
+    Keep one locked keeper near the goal, subject to the same clearance as
+    every other player. Do not assume an undocumented goal-line tolerance.
     """
+    if not players:
+        return
+
     ball = context.ball
+    if store.prev_phase != Phase.OPP_SET_PLAY:
+        store.restart_guard = None
+    keeper = next((p for p in players if p.id == store.restart_guard), None)
+    if keeper is None:
+        keeper = _select_guard(context, players)
+    store.restart_guard = keeper.id if keeper is not None else None
+    if keeper is not None:
+        keeper.action = "opp_set:keeper"
+        keeper.guard(on_line=True)
+        players = [p for p in players if p is not keeper]
+
     if ball is None:
         for p in players:
             p.action = "opp_set:hold"
@@ -487,7 +505,9 @@ def _act_our_restart(
 
     # The taker is whoever is closest to the official spot; that is also the
     # robot the kickoff/set-play formation brings to the ball.
-    taker = _nearest_spot(players, origin) if origin is not None else None
+    taker = next((p for p in players if p.id == store.restart_taker), None)
+    if taker is None:
+        taker = _nearest_spot(players, origin) if origin is not None else None
     if taker is not None:
         store.restart_taker = taker.id
 
@@ -511,12 +531,8 @@ def _act_our_restart(
                 and dist(receiver.pose.x, receiver.pose.y, *origin)
                 >= RESTART_SECOND_TOUCH_DIST_M
             )
-            if in_position:
-                receiver.action = "restart:receive"
-                receiver.move_to_position((receiver.pose.x, receiver.pose.y))
-            else:
-                receiver.action = "restart:go"
-                receiver.move_to_position(pass_target)
+            receiver.action = "restart:receive" if in_position else "restart:go"
+            receiver.move_to_position(pass_target)
             if store.restart_receiver is None:
                 store.restart_receiver = receiver.id
             rest = [p for p in rest if p is not receiver]
@@ -708,7 +724,14 @@ def _select_restart_receiver(
 def _restart_wait_points(
     context: Context, store,
 ) -> list[tuple[float, float]]:
-    """Return waiting points that stay clear of the ball and out of the way."""
+    """Return waiting points that stay clear of the ball and out of the way.
+
+    During our own kickoff the points must also sit outside the centre circle,
+    because a non-taker inside the circle before ball_free is a P-03 pick-up.
+    The lateral offset alone only cleared the 1.5 m radius by about 0.2 m, which
+    leaves no room for positioning error and robot body width, so each point is
+    pushed radially out to the same ``CIRCLE_MARGIN_M`` clearance used elsewhere.
+    """
     ball = context.ball
     base = store.restart_origin or (
         (ball.x, ball.y) if ball is not None else (0.0, 0.0)
@@ -717,6 +740,25 @@ def _restart_wait_points(
         (base[0] - RESTART_CLEAR_M, base[1] - 1.2),
         (base[0] - RESTART_CLEAR_M, base[1] + 1.2),
     ]
+
+    radius = context.field.circle_radius + CIRCLE_MARGIN_M
+    if store.cur_phase == Phase.OUR_KICKOFF:
+        # Only a kickoff spots the ball inside the circle; a corner or throw-in
+        # leaves these points untouched.
+        pushed: list[tuple[float, float]] = []
+        for sx, sy in spots:
+            dx, dy = sx - base[0], sy - base[1]
+            span = math.hypot(dx, dy)
+            if span < 1e-6:
+                pushed.append((sx, sy - radius))
+                continue
+            ux, uy = dx / span, dy / span
+            # Grow the offset until it reaches the required radius, keeping the
+            # original direction so the two points stay spread apart.
+            scale = max(span, radius)
+            pushed.append((base[0] + ux * scale, base[1] + uy * scale))
+        spots = pushed
+
     return [clamp_inside_field(context, *s, margin=0.4) for s in spots]
 
 
@@ -762,7 +804,10 @@ def _restart_taker_action(
         return
 
     taker.action = "restart:pass"
-    taker.kick(angle_to(pose.x, pose.y, *target), KICK_POWER_RESTART_PASS)
+    if ball is None:
+        taker.stop()
+        return
+    taker.kick(angle_to(ball.x, ball.y, *target), KICK_POWER_RESTART_PASS)
 
 
 def _nearest_spot(

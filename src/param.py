@@ -75,6 +75,14 @@ GUARD_LINE_DEPTH_M = 0.6            # Distance in front of the goal line (m)
 GUARD_MAX_DEPTH_M = 1.6             # Deepest allowed position (m)
 GUARD_MAX_LATERAL_M = 1.05          # Maximum lateral tracking from goal centre
 
+# On-line keeper stance used during opponent restarts. The referee exempts a
+# robot standing on its own goal line inside the goal-mouth width from the
+# 1.45 m restart avoidance radius (R-07/P-04), so this is the only legal way to
+# keep someone in front of the goal while the opponent prepares a restart.
+GUARD_LINE_OFFSET_M = 0.15          # Stand just inside our own goal line (m)
+GUARD_LINE_TRACK_M = 0.55           # Lateral tracking gain toward the ball's y
+GUARD_LINE_LATERAL_M = 1.10         # Lateral limit, kept inside the posts (m)
+
 # Support distance from the ball on the defending line. Must stay above the 3 m
 # no-activity radius used by the referee (M-05), so the target keeps a margin
 # instead of sitting right on the threshold.
