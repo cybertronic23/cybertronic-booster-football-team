@@ -125,6 +125,12 @@ class SoccerSimAgent(SoccerAgentMixin, AgentBase):
         store.cur_phase = None
         store.normal_attacker = None  # Locked normal-play attacker
         store.normal_guard = None     # Locked normal-play guard
+        store.roles = {}
+        store.opponent_carrier = None
+        store.pass_plan = None
+        store.pass_cooldown = 0.0
+        store.attack_slot = None
+        store.attack_slot_until = 0.0
         store.restart_guard = None
         # Restart bookkeeping for our kickoff and our set plays. ``origin`` is
         # the official ball placement, ``kick_at`` records where the ball sat
@@ -209,6 +215,8 @@ class SoccerSimAgent(SoccerAgentMixin, AgentBase):
 
 
 def _clear_normal_sticky(store) -> None:
+    store.pass_plan = None
+    store.attack_slot = None
     store.normal_attacker = None
     store.normal_guard = None
 
@@ -285,39 +293,242 @@ def _select_guard(
 # ======================================================================
 
 
-def _act_normal(context: Context, players: list[Player], store) -> None:
-    """Assign the nearest player to attack, the next to guard, and others to support.
+def _lane_space(context, start, end) -> float:
+    """Minimum opponent distance to the complete pass/shot segment."""
+    dx, dy = end[0]-start[0], end[1]-start[1]
+    length2 = max(dx*dx + dy*dy, 1e-9)
+    clearance = math.inf
+    for robot in context.opponents.values():
+        q = robot.pose
+        if q is None:
+            continue
+        t = max(0.0, min(1.0, ((q.x-start[0])*dx+(q.y-start[1])*dy)/length2))
+        clearance = min(clearance, dist(q.x, q.y, start[0]+t*dx, start[1]+t*dy))
+    return clearance
 
-    ``players`` contains ready players with known poses. Assign and execute
-    their roles directly here.
-    """
+
+def _role_bounds(context, role):
+    f = context.field
+    edge = -f.length/2 + f.penalty_area_length
+    if role == "keeper":
+        return (-f.length/2+ROLE_MARGIN_M, edge-ROLE_MARGIN_M,
+                -f.penalty_area_width/2+ROLE_MARGIN_M,
+                f.penalty_area_width/2-ROLE_MARGIN_M)
+    if role == "midfield":
+        return (edge+ROLE_MARGIN_M, f.circle_radius+ROLE_MARGIN_M,
+                -f.width/2+ROLE_MARGIN_M, f.width/2-ROLE_MARGIN_M)
+    return (f.circle_radius-ROLE_MARGIN_M,
+            f.length/2-f.goal_area_length,
+            -f.width/2+ROLE_MARGIN_M, f.width/2-ROLE_MARGIN_M)
+
+
+def _role_point(context, role, x, y):
+    lo, hi, bottom, top = _role_bounds(context, role)
+    return (max(lo, min(hi, x)), max(bottom, min(top, y)))
+
+
+def _stable_roles(context, players, store):
+    """Retain available identities, filling vacancies without global reshuffles."""
+    available = {p.id: p for p in players}
+    roles = {role: pid for role, pid in store.roles.items() if pid in available}
+    unused = [p for p in players if p.id not in roles.values()]
+    for role in ("keeper", "striker", "midfield"):
+        if role not in roles and unused:
+            player = (max(unused, key=lambda p: p.pose.x) if role == "striker"
+                      else min(unused, key=lambda p: p.pose.x))
+            roles[role] = player.id
+            unused.remove(player)
+    store.roles = roles
+    return {role: available[pid] for role, pid in roles.items()}
+
+
+def _formation(context, roles, carrier):
+    """Choose open diagonal outlets with separation and triangle area costs."""
+    ball = context.ball
+    targets = {}
+    for role in ("keeper", "midfield", "striker"):
+        player = roles.get(role)
+        if player is None:
+            continue
+        base_x = {"keeper": ball.x-ATTACK_REAR_M,
+                  "midfield": ball.x-ROLE_SUPPORT_M,
+                  "striker": ball.x+ATTACK_LEAD_M}[role]
+        if role == "keeper":
+            base_x = min(base_x, -context.field.length/2+context.field.penalty_area_length-ROLE_MARGIN_M)
+        candidates = [_role_point(context, role, base_x+dx, y)
+                      for dx in (-ROLE_SUPPORT_M, 0.0, ROLE_SUPPORT_M)
+                      for y in (-ATTACK_WIDTH_M, -ORGANIZER_WIDTH_M,
+                                ORGANIZER_WIDTH_M, ATTACK_WIDTH_M)]
+        def score(point):
+            lane = min(_lane_space(context, (ball.x, ball.y), point), PASS_MAX_M)
+            travel = dist(player.pose.x, player.pose.y, *point)
+            others = [(q.pose.x, q.pose.y) for q in roles.values() if q is not player]
+            spacing = min((dist(*point, *q) for q in others), default=ATTACK_REAR_M)
+            shape_penalty = 0.0
+            if len(others) == 2:
+                a, b = others
+                baseline = max(dist(*a, *b), ROLE_MARGIN_M)
+                altitude = abs((b[0]-a[0])*(point[1]-a[1])-(b[1]-a[1])*(point[0]-a[0])) / baseline
+                shape_penalty = max(0.0, SHAPE_MIN_ALTITUDE_M-altitude)*SHAPE_PENALTY
+            shape_penalty += max(0.0, SHAPE_MIN_SPACING_M-spacing)*SHAPE_PENALTY
+            area = 0.0
+            if targets:
+                q = list(targets.values())[-1]
+                area = abs((q[0]-ball.x)*(point[1]-ball.y)-(q[1]-ball.y)*(point[0]-ball.x))
+            return lane + min(spacing, ATTACK_REAR_M) + min(area, ROLE_AREA_CAP) - ROLE_TRAVEL_COST*travel - shape_penalty
+        if player is carrier:
+            targets[role] = (player.pose.x, player.pose.y)
+        else:
+            targets[role] = max(candidates, key=score)
+    return targets
+
+
+def _opponent_in_control(context, players, store):
+    """Estimate possession from observed opponent proximity, with hysteresis."""
+    ball = context.ball
+    candidates = [(rid, robot, dist(robot.pose.x, robot.pose.y, ball.x, ball.y))
+                  for rid, robot in context.opponents.items() if robot.pose is not None]
+    if not candidates:
+        store.opponent_carrier = None
+        return None
+    nearest = min(candidates, key=lambda item: item[2])
+    previous = next((item for item in candidates if item[0] == store.opponent_carrier), None)
+    if previous is not None and previous[2] <= nearest[2]+POSSESSION_HYSTERESIS_M:
+        nearest = previous
+    our_distance = min((_player_dist_to_ball(context,p) for p in players), default=math.inf)
+    threshold = OPP_CONTROL_M + (POSSESSION_HYSTERESIS_M if previous is not None else 0.0)
+    if nearest[2] > threshold or nearest[2] > our_distance+POSSESSION_HYSTERESIS_M:
+        store.opponent_carrier = None
+        return None
+    store.opponent_carrier = nearest[0]
+    return nearest[1]
+
+
+def _defend_carrier(context, roles, opponent):
+    """Striker presses the goal-side outlet; midfielder covers the next line."""
+    ball = context.ball
+    gx, gy = own_goal(context)
+    dx, dy = gx-opponent.pose.x, gy-opponent.pose.y
+    length = max(math.hypot(dx,dy), ROLE_MARGIN_M)
+    for role, player in roles.items():
+        if role == "keeper":
+            player.guard()
+            player.action = "keeper:defend"
+        elif role == "striker":
+            point = _role_point(context, role,
+                opponent.pose.x+dx/length*PRESS_STANDOFF_M,
+                opponent.pose.y+dy/length*PRESS_STANDOFF_M)
+            # Permit retreat into midfield for pressure, without entering our box.
+            point = (max(-context.field.length/2+context.field.penalty_area_length+ROLE_MARGIN_M,
+                         min(point[0], opponent.pose.x+dx/length*PRESS_STANDOFF_M)), point[1])
+            player.walk_to(point, face=angle_to(player.pose.x,player.pose.y,ball.x,ball.y), avoid_robots=True)
+            player.action = "striker:press"
+        else:
+            point = _role_point(context,role,ball.x-ROLE_SUPPORT_M,-ball.y*MIDFIELD_COVER_GAIN)
+            player.move_to_position(point)
+            player.action = "midfield:cover"
+
+
+def _act_normal(context: Context, players: list[Player], store) -> None:
     if not players:
         return
-
-    attacker = _select_closest_attacker(
-        context, players, getattr(store, "normal_attacker", None),
-    )
-    if attacker is None:
+    roles = _stable_roles(context, players, store)
+    ball = context.ball
+    if ball is None:
+        store.pass_plan = None
+        for player in players:
+            player.stop()
         return
-    store.normal_attacker = attacker.id
-    attacker.action = "attack"
-    attacker.attack()
-
-    # The remaining player nearest our goal becomes the guard.
-    rest = [p for p in players if p is not attacker]
-    if rest:
-        guard = _select_guard(
-            context, rest, getattr(store, "normal_guard", None),
-        )
-        if guard is not None:
-            store.normal_guard = guard.id
-            guard.guard()
-            rest = [p for p in rest if p is not guard]
-
-    # All other players support.
-    for p in rest:
-        p.action = "support"
-        p.support()
+    opponent = _opponent_in_control(context, players, store)
+    if opponent is not None:
+        store.pass_plan = None
+        for player in players:
+            player.release_kick()
+        _defend_carrier(context, roles, opponent)
+        return
+    # Only players whose role zone covers the ball may chase it. The striker
+    # can press back into midfield, but never replaces the keeper in the box.
+    candidates = []
+    for role, player in roles.items():
+        lo, hi, bottom, top = _role_bounds(context, role)
+        if role == "striker":
+            lo = context.field.circle_radius-ROLE_PRESS_BACK_M
+        if lo <= ball.x <= hi and bottom <= ball.y <= top:
+            candidates.append(player)
+    carrier = _select_closest_attacker(context, candidates, store.normal_attacker)
+    if carrier is not None:
+        store.normal_attacker = carrier.id
+    targets = _formation(context, roles, carrier)
+    by_id = {p.id: p for p in players}
+    plan = store.pass_plan
+    if plan is not None:
+        sender_id, receiver_id, target, expires, origin = plan
+        sender, receiver = by_id.get(sender_id), by_id.get(receiver_id)
+        moved = dist(ball.x, ball.y, *origin) > PASS_CONTROL_M
+        near = receiver is not None and _player_dist_to_ball(context, receiver) < PASS_CONTROL_M
+        stolen = any(q.pose is not None and dist(q.pose.x,q.pose.y,ball.x,ball.y) < PASS_CONTROL_M
+                     for q in context.opponents.values())
+        if sender is None or receiver is None or context.now > expires or stolen or (moved and near):
+            store.pass_plan = None
+            store.pass_cooldown = context.now+PASS_COOLDOWN_S
+            if sender is not None:
+                sender.release_kick()
+        else:
+            for role, player in roles.items():
+                if player is sender and not moved:
+                    if _lane_space(context, (ball.x,ball.y), target) >= PASS_LANE_M:
+                        player.kick(angle_to(ball.x,ball.y,*target), PASS_POWER)
+                        player.action = role+":pass"
+                    else:
+                        player.stop()
+                        store.pass_plan = None
+                elif player is receiver:
+                    point = _role_point(context, role, ball.x, ball.y) if moved else target
+                    player.move_to_position(point)
+                    player.action = role+":receive"
+                else:
+                    player.move_to_position(targets[role])
+                    player.action = role+":support"
+            return
+    for role, player in roles.items():
+        if player is not carrier:
+            if role == "keeper" and (ball.x < ORGANIZER_DANGER_X or carrier is None):
+                player.guard()
+            else:
+                player.move_to_position(targets[role])
+            player.action = role+":support"
+    if carrier is None:
+        return
+    role = next(role for role,p in roles.items() if p is carrier)
+    aim = carrier.aim_point()
+    shot = (role != "keeper" and dist(ball.x,ball.y,*aim) <= SHOT_PREFERRED_RANGE_M
+            and _lane_space(context,(ball.x,ball.y),aim) >= PASS_LANE_M)
+    if shot:
+        carrier.attack()
+        carrier.action = role+":shoot"
+        return
+    preferences = {"keeper": ("midfield", "striker"),
+                   "midfield": ("striker", "keeper"),
+                   "striker": ("midfield", "keeper")}
+    if context.now >= store.pass_cooldown and _player_dist_to_ball(context,carrier) < PASS_CONTROL_M:
+        for receiver_role in preferences[role]:
+            receiver = roles.get(receiver_role)
+            if receiver is None:
+                continue
+            target = targets[receiver_role]
+            length = dist(ball.x,ball.y,*target)
+            if (PASS_MIN_M <= length <= PASS_MAX_M
+                    and _player_dist_to_position(receiver,target) < PASS_CONTROL_M
+                    and _lane_space(context,(ball.x,ball.y),target) >= PASS_LANE_M
+                    and all(q.pose is None or dist(q.pose.x,q.pose.y,*target) > PASS_TARGET_CLEAR_M
+                            for q in context.opponents.values())):
+                store.pass_plan = (carrier.id,receiver.id,target,context.now+PASS_DURATION_S,(ball.x,ball.y))
+                carrier.kick(angle_to(ball.x,ball.y,*target),PASS_POWER)
+                carrier.action = role+":pass"
+                return
+    # Approach without firing an unplanned long shot while outlets get ready.
+    carrier.walk_to(_role_point(context,role,ball.x,ball.y), avoid_robots=True)
+    carrier.action = role+":organize"
 
 
 # ======================================================================

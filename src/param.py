@@ -203,3 +203,40 @@ PLAN_MAX_OFFSET = math.radians(100)     # Maximum offset from target heading (ra
 # ======================================================================
 
 KICK_TARGET_MARK_SIZE_M = 0.18
+# Coordinated open-play attack (metres and seconds).
+PASS_MIN_M = 2.0
+PASS_MAX_M = 5.5
+PASS_LANE_M = 0.8
+PASS_TARGET_CLEAR_M = 1.2
+PASS_CONTROL_M = 0.9
+PASS_DURATION_S = 4.0
+PASS_COOLDOWN_S = 1.5
+PASS_POWER = 3.0
+ATTACK_WIDTH_M = 2.5
+ATTACK_LEAD_M = 2.0
+ATTACK_REAR_M = 3.6
+ATTACK_SLOT_HOLD_S = 1.0
+SHOT_PREFERRED_RANGE_M = 5.0
+
+# Rear distributor joins possession while staying in our half.
+ORGANIZER_PRESSURE_M = 1.8
+ORGANIZER_DANGER_X = -2.0
+ORGANIZER_MAX_X = -0.8
+ORGANIZER_WIDTH_M = 1.6
+ORGANIZER_MIN_ADVANCE_M = 1.0
+
+# Stable role zones and flexible triangular support.
+ROLE_MARGIN_M = 0.35
+ROLE_SUPPORT_M = 1.2
+ROLE_PRESS_BACK_M = 2.0
+ROLE_AREA_CAP = 6.0
+ROLE_TRAVEL_COST = 0.2
+
+# Actual-position shape correction and opponent possession estimate.
+SHAPE_MIN_ALTITUDE_M = 1.0
+SHAPE_MIN_SPACING_M = 1.8
+SHAPE_PENALTY = 8.0
+OPP_CONTROL_M = 0.8
+POSSESSION_HYSTERESIS_M = 0.2
+PRESS_STANDOFF_M = 0.8
+MIDFIELD_COVER_GAIN = 0.5
