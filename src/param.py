@@ -253,3 +253,20 @@ DEFENSE_COVER_M = 2.0
 DEFENSE_MARK_M = 0.8
 DEFENSE_COVER_WIDTH_M = 1.8
 DEFENSE_CLEAR_FORWARD_M = 3.0
+
+# Striker-to-midfield kickoff, safely away from the touchline.
+KICKOFF_RECEIVE_BACK_M = 1.8
+KICKOFF_RECEIVE_SIDE_M = 0.8
+KICKOFF_RECEIVER_TOL_M = 0.35
+KICKOFF_LAYOFF_POWER = 1.5
+KICKOFF_HANDOFF_S = 12.0
+
+# Controlled progression fallback and defensive clearance.
+PROGRESS_DISTANCE_M = 2.0
+PROGRESS_CENTER_GAIN = 0.6
+PROGRESS_POWER = 1.5
+DEFENSE_CLEAR_POWER = 4.0
+
+# Receiving estimates (not official touch confirmation).
+RECEIVE_CONTROL_M = 0.55
+RECEIVE_SETTLE_S = 0.25
