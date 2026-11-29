@@ -1,0 +1,850 @@
+"""SoccerSim strategy entry point and primary match logic.
+
+Structure, from high level to low level:
+- main.py (this file): match strategy. ``play()`` dispatches through the Phase
+  state machine to ``_act_*`` functions. Each function selects an attacker,
+  usually the player nearest the ball, and invokes Player actions directly.
+- player.py: Player control handle and high-level actions such as ``attack``,
+  ``take_kickoff``, ``move_to_position``, and ``walk_to``. Add new skills there.
+- utils/: movement, geometry, and obstacle-avoidance helpers such as
+  ``opponent_goal``, ``dist``, and ``angle_to``.
+- framework/: platform plumbing that users normally do not modify.
+
+To change the playing style, primarily edit the Phase state machine, ``_act_*``
+behaviors, and positioning formulas in this file.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from enum import Enum
+
+from booster_agent_framework import AgentBase
+
+from .framework.agent import SoccerAgentMixin
+from .framework.types import KICKING_TEAM_NONE, Context, GameState, SetPlay
+from .param import *
+from .player import Player
+from .utils import angle_to, clamp_inside_field, dist, own_goal
+
+
+_log = logging.getLogger(__name__)
+
+
+# ======================================================================
+# Phase state machine: match phase classification
+# ======================================================================
+
+
+class Phase(Enum):
+    """Top-level match phase controlling normal play, restarts, and stops."""
+    NORMAL = "normal"              # Normal contest while PLAYING
+    OUR_KICKOFF = "our_kickoff"    # Our kickoff during early SET/PLAYING
+    OPP_KICKOFF = "opp_kickoff"    # Opponent kickoff; keep clear
+    OUR_SET_PLAY = "our_set_play"  # Our free kick, corner, or goal kick
+    OPP_SET_PLAY = "opp_set_play"  # Opponent set play; keep clear
+    READY = "ready"                # Move into READY positions
+    STOPPED = "stopped"            # Non-kickoff SET, INITIAL, FINISHED, or stopped
+
+
+def get_phase(context: Context) -> Phase:
+    """Determine the current phase from the GameController state."""
+    g = context.game
+    if g is None:
+        return Phase.STOPPED
+
+    state = g.state
+
+    # READY: move to ready positions.
+    if state == GameState.READY:
+        return Phase.READY
+
+    # PLAYING: normal play or an active kickoff/set play.
+    if state == GameState.PLAYING and not g.stopped:
+        kicking_team_known = g.kicking_team != KICKING_TEAM_NONE
+
+        # For a set play, kicking_team identifies the team taking it. While the
+        # taker is still unknown, treat the restart as the opponent's: retreating
+        # is the conservative read of R-06 and P-04, whereas charging in risks a
+        # 30 s penalty for touching the ball first.
+        if g.set_play != SetPlay.NONE:
+            if kicking_team_known and g.kicking_team == context.team_id:
+                return Phase.OUR_SET_PLAY
+            return Phase.OPP_SET_PLAY
+
+        # During the kickoff countdown, kicking_team identifies the taker. An
+        # unknown taker is also treated as the opponent; every waiting position
+        # in _act_opp_kickoff already sits outside the center circle.
+        if g.secondary_time > 0:
+            if kicking_team_known and g.kicking_team == context.team_id:
+                return Phase.OUR_KICKOFF
+            return Phase.OPP_KICKOFF
+
+        # Normal play.
+        return Phase.NORMAL
+
+    # Remain stationary during SET, INITIAL, FINISHED, or a stoppage.
+    return Phase.STOPPED
+
+def get_set_play_type(context: Context) -> SetPlay:
+    """Return the active set-play type, or ``SetPlay.NONE`` when unavailable.
+
+    This reads the GameController's ``set_play`` field without identifying the
+    taking team. :func:`get_phase` distinguishes OUR_SET_PLAY from OPP_SET_PLAY;
+    this function only identifies the type.
+
+    The seven possible values from framework.types.SetPlay are:
+    - ``NONE``: no set play, such as normal play or a kickoff
+    - ``DIRECT_FREE_KICK``: a direct free kick that may score immediately
+    - ``INDIRECT_FREE_KICK``: another player must touch the ball before a goal
+    - ``PENALTY_KICK``: a penalty kick
+    - ``THROW_IN``: a kick-in from touch
+    - ``GOAL_KICK``: a goal kick
+    - ``CORNER_KICK``: a corner kick
+    """
+    g = context.game
+    if g is None:
+        return SetPlay.NONE
+    return g.set_play
+
+
+# ======================================================================
+# Agent entry point
+# ======================================================================
+
+
+class SoccerSimAgent(SoccerAgentMixin, AgentBase):
+    """3v3 SoccerSim agent."""
+
+    player_class = Player
+
+    def init_store(self, store) -> None:
+        _log.info("init_store called")
+        store.prev_phase = None       # Previous phase, used to detect transitions
+        store.cur_phase = None
+        store.normal_attacker = None  # Locked normal-play attacker
+        store.normal_guard = None     # Locked normal-play guard
+        # Restart bookkeeping for our kickoff and our set plays. ``origin`` is
+        # the official ball placement, ``kick_at`` records where the ball sat
+        # when it first left that spot, which is the taker's first touch, and
+        # ``second_touch`` is the receiver's touch more than 0.5 m out (G-03).
+        store.restart_origin = None
+        store.restart_taker = None
+        store.restart_receiver = None
+        store.restart_kick_at = None
+        store.restart_second_touch = None
+        store.restart_phase = None    # Phase the restart bookkeeping belongs to
+        store.set_play_type = None    # Set play type seen on the previous frame
+
+    @staticmethod
+    def play(context: Context, players: list[Player], store) -> None:
+        phase = get_phase(context)
+        store.prev_phase = store.cur_phase
+        store.cur_phase = phase
+
+        # Draw per-frame visualizations.
+        _analyze_and_draw(context, players, store)
+
+        # Draw the current phase as a label just outside the field.
+        from .framework import debugdraw
+        g = context.game
+        game_state = g.state.value if g is not None else "none"
+        set_play = g.set_play.value if g is not None else "none"
+        secondary_time = g.secondary_time if g is not None else 0.0
+        debugdraw.text(
+            0.0, context.field.width / 2.0 + 0.2,
+            f"phase={phase.value} state={game_state} set={set_play} secondary={secondary_time:.1f}",
+            rgb=(1.0, 1.0, 0.0), ns="phase",
+        )
+
+        # Handle readiness and retain only players that can act this frame.
+        # ensure_ready asynchronously gets up or switches to walk mode without
+        # moving. Penalized players also prepare so they can rejoin immediately.
+        # Penalized or unready players are excluded from role assignment to avoid
+        # selecting an attacker who cannot move.
+        active: list[Player] = []
+        for p in players:
+            ready = p.ensure_ready()
+            if p.is_penalized:
+                p.action = "penalized"     # May prepare, but cannot move
+                p.stop()
+            elif not ready:
+                p.action = "fallen" if p.is_fallen else "switching_mode"
+            elif p.pose is None:
+                p.action = "no_pose"       # Exclude players with unknown positions
+                p.stop()
+            else:
+                active.append(p)
+
+        # Dispatch the team once per phase; _act_* owns team-wide role assignment.
+        if phase == Phase.NORMAL:
+            _act_normal(context, active, store)
+        elif phase == Phase.OUR_KICKOFF:
+            _clear_normal_sticky(store)
+            _act_our_restart(context, active, store, is_kickoff=True)
+        elif phase == Phase.OPP_KICKOFF:
+            _clear_normal_sticky(store)
+            _act_opp_kickoff(context, active)
+        elif phase == Phase.OUR_SET_PLAY:
+            _clear_normal_sticky(store)
+            _act_our_restart(context, active, store, is_kickoff=False)
+        elif phase == Phase.OPP_SET_PLAY:
+            _clear_normal_sticky(store)
+            _act_opp_set_play(context, active)
+        elif phase == Phase.READY:
+            _clear_normal_sticky(store)
+            _act_ready(context, active)
+        elif phase == Phase.STOPPED:
+            _clear_normal_sticky(store)
+            for p in active:
+                p.action = "stopped"
+                p.stop()
+
+        # Draw every teammate last, including penalized, unready, and stopped
+        # players, so markers remain visible during states such as SET.
+        for p in players:
+            _draw_teammate_marker(p)
+
+
+def _clear_normal_sticky(store) -> None:
+    store.normal_attacker = None
+    store.normal_guard = None
+
+
+# ======================================================================
+# Shared selection helpers
+# ======================================================================
+
+
+def _player_dist_to_position(p: Player, target: tuple[float, float]) -> float:
+    """Return infinity when the player's position is unknown."""
+    pose = p.pose
+    if pose is None:
+        return math.inf
+    return dist(pose.x, pose.y, *target)
+
+
+def _player_dist_to_ball(context: Context, p: Player) -> float:
+    """Return a player's distance to the ball's current position."""
+    ball = context.ball
+    if ball is None:
+        return math.inf
+    return _player_dist_to_position(p, (ball.x, ball.y))
+
+
+def _select_closest_attacker(
+    context: Context,
+    players: list[Player],
+    preferred_id: int | None = None,
+) -> Player | None:
+    """Select the player with the lowest effective distance to the ball.
+
+    ``preferred_id`` keeps the previous frame's attacker unless another player
+    is clearly closer, which prevents distance ranking from swapping roles every
+    frame and interrupting cross-frame actions.
+    """
+    ranked = [(p, _player_dist_to_ball(context, p)) for p in players]
+    if not ranked:
+        return None
+    best, best_dist = min(ranked, key=lambda item: item[1])
+    preferred = next((item for item in ranked if item[0].id == preferred_id), None)
+    if (
+        preferred is not None
+        and preferred[1] <= best_dist + ATTACKER_KEEP_DIST_MARGIN_M
+    ):
+        return preferred[0]
+    return best
+
+
+def _select_guard(
+    context: Context,
+    players: list[Player],
+    preferred_id: int | None = None,
+) -> Player | None:
+    """Select the player nearest our goal, with the same stickiness rule.
+
+    The guard choice used to be recomputed every frame, so two defenders whose
+    distances were almost equal swapped roles constantly and kept cancelling
+    each other's walk commands.
+    """
+    gx, gy = own_goal(context)
+    ranked = [(p, _player_dist_to_position(p, (gx, gy))) for p in players]
+    if not ranked:
+        return None
+    best, best_dist = min(ranked, key=lambda item: item[1])
+    preferred = next((item for item in ranked if item[0].id == preferred_id), None)
+    if preferred is not None and preferred[1] <= best_dist + GUARD_KEEP_DIST_MARGIN_M:
+        return preferred[0]
+    return best
+
+
+# ======================================================================
+# Normal play
+# ======================================================================
+
+
+def _act_normal(context: Context, players: list[Player], store) -> None:
+    """Assign the nearest player to attack, the next to guard, and others to support.
+
+    ``players`` contains ready players with known poses. Assign and execute
+    their roles directly here.
+    """
+    if not players:
+        return
+
+    attacker = _select_closest_attacker(
+        context, players, getattr(store, "normal_attacker", None),
+    )
+    if attacker is None:
+        return
+    store.normal_attacker = attacker.id
+    attacker.action = "attack"
+    attacker.attack()
+
+    # The remaining player nearest our goal becomes the guard.
+    rest = [p for p in players if p is not attacker]
+    if rest:
+        guard = _select_guard(
+            context, rest, getattr(store, "normal_guard", None),
+        )
+        if guard is not None:
+            store.normal_guard = guard.id
+            guard.guard()
+            rest = [p for p in rest if p is not guard]
+
+    # All other players support.
+    for p in rest:
+        p.action = "support"
+        p.support()
+
+
+# ======================================================================
+# Opponent restarts: retreat, then re-enter once the official phase changes
+# ======================================================================
+
+
+def _act_opp_kickoff(context: Context, players: list[Player]) -> None:
+    """Guard the goal while the others wait outside the center circle.
+
+    The waiting points sit past OPP_KICKOFF_WAIT_M from the ball, which clears
+    both the 1.5 m center circle and the 3 m no-activity radius, and they are
+    laterally staggered so two players do not queue on the same line.
+    """
+    if not players:
+        return
+    guard = _select_guard(context, players)
+    if guard is not None:
+        guard.guard()
+        players = [p for p in players if p is not guard]
+
+    ball = context.ball
+    if ball is None:
+        for p in players:
+            p.action = "opp_kickoff:hold"
+            p.stop()
+        return
+
+    for i, p in enumerate(players):
+        side = 1.0 if i % 2 == 0 else -1.0
+        target = _kickoff_wait_point(context, ball, side * OPP_KICKOFF_WAIT_LATERAL_M)
+        p.action = "opp_kickoff:wait"
+        p.move_to_position(target)
+
+
+def _kickoff_wait_point(
+    context: Context, ball, lateral: float,
+) -> tuple[float, float]:
+    """Return a waiting point legal for an opponent kickoff.
+
+    The point must clear three separate constraints at once:
+
+    * P-04/R-07: farther than 1.45 m from the ball, with margin.
+    * The center circle: outside ``circle_radius`` around the kickoff mark.
+    * M-05: farther than 3 m from the ball, so waiting does not count as being
+      inactive next to the ball.
+
+    The search starts at the preferred distance and keeps stepping back along
+    -x until a point satisfies all of them, so the result is always legal even
+    when the ball sits near our own goal.
+    """
+    field = context.field
+    half_l = field.length / 2.0
+    half_w = field.width / 2.0
+    clearance = max(field.circle_radius, OPP_SET_PLAY_CLEARANCE_M) + CIRCLE_MARGIN_M
+    lat = clamp_inside_field(context, 0.0, lateral, margin=0.5)[1]
+
+    x = ball.x - max(OPP_KICKOFF_WAIT_M, clearance + 1.5)
+    for _ in range(10):
+        x = max(-half_l + 0.6, x)
+        far_from_ball = math.hypot(x - ball.x, lat - ball.y) >= clearance
+        outside_circle = math.hypot(x, lat) >= field.circle_radius + CIRCLE_MARGIN_M
+        our_half = x < 0.0
+        if far_from_ball and outside_circle and our_half:
+            return (x, lat)
+        x -= 0.5
+
+    return (max(-half_l + 0.6, x), lat)
+
+
+def _act_opp_set_play(context: Context, players: list[Player]) -> None:
+    """Retreat from the ball and wait for the official phase to change.
+
+    A player already outside the referee's 1.45 m line may hold, but waiting at
+    that line risks a touch inside it once positioning error is added, so it
+    keeps backing off to OPP_SET_PLAY_HOLD_M. Players still inside retreat
+    straight out along the ball-to-player ray, which is the shortest legal exit.
+    """
+    ball = context.ball
+    if ball is None:
+        for p in players:
+            p.action = "opp_set:hold"
+            p.stop()
+        return
+
+    for i, p in enumerate(players):
+        pose = p.pose
+        if pose is None:
+            p.stop()
+            continue
+        away = dist(pose.x, pose.y, ball.x, ball.y)
+        if away >= OPP_SET_PLAY_HOLD_M:
+            p.action = "opp_set:hold"
+            p.stop()
+            continue
+
+        side = 1.0 if i % 2 == 0 else -1.0
+        target = _retreat_point(
+            context, ball.x, ball.y,
+            OPP_SET_PLAY_WAIT_M, side * OPP_SET_PLAY_WAIT_LATERAL_M,
+        )
+        p.action = "opp_set:retreat"
+        p.move_to_position(target)
+
+
+def _retreat_point(
+    context: Context,
+    ball_x: float,
+    ball_y: float,
+    distance: float,
+    lateral: float,
+) -> tuple[float, float]:
+    """Return a point ``distance`` from the ball, shifted along our goal side.
+
+    The point is placed between the ball and our own goal, offset sideways by
+    ``lateral`` so several players spread out instead of stacking, then clamped
+    inside the field.
+    """
+    gx, gy = own_goal(context)
+    dx, dy = gx - ball_x, gy - ball_y
+    span = math.hypot(dx, dy)
+    if span < 1e-6:
+        ux, uy = -1.0, 0.0
+    else:
+        ux, uy = dx / span, dy / span
+    target = (ball_x + ux * distance, ball_y + uy * distance + lateral)
+    return clamp_inside_field(
+        context, *target, margin=OPP_SET_PLAY_FIELD_MARGIN_M,
+    )
+
+
+# ======================================================================
+# Our restarts: kickoff, kick-in, goal kick, corner, free kicks
+# ======================================================================
+#
+# Current rule: a goal by the restarting team only counts when at least two
+# robots have touched the ball and at least one of those touches happened more
+# than 0.5 m from the official restart spot. The rule survives ball_free, so the
+# bookkeeping must too. A first-touch shot therefore always wastes the goal.
+#
+# From this strategy's view the two touches are:
+#   1. the taker's layoff pass, aimed at a receiver standing well over 0.5 m
+#      from the spot;
+#   2. the receiver's touch, which is automatically the ">0.5 m" touch.
+# The restart spot is the official placement and never the ball's own drift.
+#
+# While restricted, the non-takers wait clear of the ball and keep facing it so
+# they stay active (M-05). Everything runs while ``set_play`` is still reported,
+# which keeps the actions inside the official restart window.
+
+
+def _act_our_restart(
+    context: Context, players: list[Player], store, *, is_kickoff: bool,
+) -> None:
+    """Organize our kickoff or set play around a two-touch layoff.
+
+    Until the ball leaves the official restart spot only the taker acts on it:
+    it holds a short distance behind the ball and passes to a receiver that is
+    already far enough away. Once the ball has left the spot, the nearest
+    player attacks while the guard covers the goal.
+    """
+    if not players:
+        return
+
+    first_touch = _restart_update(context, store, is_kickoff=is_kickoff)
+    origin = store.restart_origin
+    pass_target = _restart_pass_target(context, store)
+
+    # The taker is whoever is closest to the official spot; that is also the
+    # robot the kickoff/set-play formation brings to the ball.
+    taker = _nearest_spot(players, origin) if origin is not None else None
+    if taker is not None:
+        store.restart_taker = taker.id
+
+    if not first_touch:
+        if taker is not None:
+            _restart_taker_action(context, taker, store)
+            rest = [p for p in players if p is not taker]
+        else:
+            rest = list(players)
+
+        # Pick a receiver that is not the taker and that already sits far enough
+        # from the spot, then keep it in place for the pass.
+        receiver = _select_restart_receiver(
+            context, rest, origin, pass_target,
+        )
+        if receiver is not None:
+            in_position = (
+                origin is not None
+                and dist(receiver.pose.x, receiver.pose.y, *origin)
+                >= RESTART_SECOND_TOUCH_DIST_M
+            )
+            if in_position:
+                receiver.action = "restart:receive"
+                receiver.move_to_position((receiver.pose.x, receiver.pose.y))
+            else:
+                receiver.action = "restart:go"
+                receiver.move_to_position(pass_target)
+            if store.restart_receiver is None:
+                store.restart_receiver = receiver.id
+            rest = [p for p in rest if p is not receiver]
+
+        _assign_rest(rest, "restart:wait", _restart_wait_points(context, store))
+        return
+
+    # Second phase: the ball is live, so the nearest player challenges it.
+    attacker = _select_closest_attacker(context, players)
+    if attacker is not None:
+        attacker.action = "restart:attack"
+        attacker.attack()
+        players = [p for p in players if p is not attacker]
+
+    rest = list(players)
+    if rest:
+        guard = _select_guard(context, rest)
+        if guard is not None:
+            guard.guard()
+            rest = [p for p in rest if p is not guard]
+    _assign_rest(rest, "restart:wait", _restart_wait_points(context, store))
+
+
+def _assign_rest(
+    players: list[Player],
+    action: str,
+    targets: list[tuple[float, float]],
+) -> None:
+    """Give every leftover player one waiting target."""
+    for p, target in zip(players, targets):
+        p.action = action
+        p.move_to_position(target)
+    for p in players[len(targets):]:
+        p.action = action
+        p.stop()
+
+
+def _restart_update(context: Context, store, *, is_kickoff: bool) -> bool:
+    """Record the restart spot and first touch; return whether the ball is live.
+
+    The spot is captured on the first frame the official restart is visible and
+    the first touch is recorded while the ball is still near that spot. Both
+    survive later phases because ball_free does not revive a wasted goal.
+    """
+    phase = store.cur_phase
+    ball = context.ball
+    set_play = get_set_play_type(context)
+
+    first_frame = getattr(store, "restart_phase", None) != phase
+    if first_frame:
+        store.restart_phase = phase
+
+    if is_kickoff:
+        # A kickoff restarts after a kickoff countdown, not after set-play text
+        # that the referee may already have cleared on this frame.
+        if first_frame or store.set_play_type != set_play:
+            _reset_restart(store)
+        store.set_play_type = set_play
+    elif set_play != SetPlay.NONE and store.set_play_type != set_play:
+        # A different set-play type means a different restart. Re-entering the
+        # same type keeps the current spot and touch record.
+        _reset_restart(store)
+        store.set_play_type = set_play
+
+    if ball is None:
+        return store.restart_kick_at is not None
+    if store.restart_origin is None:
+        store.restart_origin = (ball.x, ball.y)
+        return False
+    if (
+        store.restart_kick_at is None
+        and dist(ball.x, ball.y, *store.restart_origin)
+        >= RESTART_TOUCH_DETECT_M
+    ):
+        store.restart_kick_at = (ball.x, ball.y)
+    return store.restart_kick_at is not None
+
+
+def _reset_restart(store) -> None:
+    store.restart_origin = None
+    store.restart_taker = None
+    store.restart_receiver = None
+    store.restart_kick_at = None
+    store.restart_second_touch = None
+
+
+def _restart_pass_target(
+    context: Context, store,
+) -> tuple[float, float]:
+    """Return the layoff receiving point, well beyond the 0.5 m rule.
+
+    The point sits in front of the ball on the attacking side and is offset
+    across the field by a full metre-scale distance, so the receiver is far
+    outside the 0.5 m circle around the restart spot and the pass never travels
+    toward our own goal (G-04).
+    """
+    ball = context.ball
+    if ball is None:
+        return (0.0, 0.0)
+    origin = store.restart_origin or (ball.x, ball.y)
+    lateral = RESTART_PASS_LATERAL_M
+    if origin[1] >= 0.0:
+        lateral = -lateral
+
+    # G-04: the first kick must never travel toward our own goal. Forcing the
+    # receiving point to stay at or in front of the ball guarantees the kick
+    # direction has no -x component, so it cannot head for our goal line. Near a
+    # corner the forward lead simply collapses to a purely sideways pass instead
+    # of being clamped behind the ball.
+    half_length = context.field.length / 2.0
+    half_width = context.field.width / 2.0
+    tx = max(origin[0], min(origin[0] + RESTART_PASS_DIST_M, half_length - 0.5))
+    ty = origin[1] + lateral
+    ty = max(-half_width + 0.5, min(half_width - 0.5, ty))
+    return (tx, ty)
+
+
+def _select_restart_receiver(
+    context: Context,
+    players: list[Player],
+    origin: tuple[float, float] | None,
+    pass_target: tuple[float, float],
+) -> Player | None:
+    """Return the best available receiver for the layoff pass.
+
+    Prefer someone already outside the 0.5 m circle around the spot, and among
+    those the one closest to the pass target, so the pass is short and the
+    touch is legal.
+    """
+    candidates = [p for p in players if p.pose is not None]
+    if not candidates:
+        return None
+
+    def score(p: Player) -> tuple[int, float]:
+        pose = p.pose
+        clear = (
+            0 if origin is not None
+            and dist(pose.x, pose.y, *origin) >= RESTART_SECOND_TOUCH_DIST_M
+            else 1
+        )
+        return clear, dist(pose.x, pose.y, *pass_target)
+
+    return min(candidates, key=score)
+
+
+def _restart_wait_points(
+    context: Context, store,
+) -> list[tuple[float, float]]:
+    """Return waiting points that stay clear of the ball and out of the way."""
+    ball = context.ball
+    base = store.restart_origin or (
+        (ball.x, ball.y) if ball is not None else (0.0, 0.0)
+    )
+    spots = [
+        (base[0] - RESTART_CLEAR_M, base[1] - 1.2),
+        (base[0] - RESTART_CLEAR_M, base[1] + 1.2),
+    ]
+    return [clamp_inside_field(context, *s, margin=0.4) for s in spots]
+
+
+def _restart_taker_action(
+    context: Context, taker: Player, store,
+) -> None:
+    """Hold the taker short of the ball and play the layoff pass.
+
+    The taker stops behind the ball so it cannot shove it off the official spot
+    before the restart, and the kick direction aims at the receiver instead of
+    the goal, so the first touch can never be a shot that wastes the restart.
+    """
+    pose = taker.pose
+    if pose is None:
+        taker.stop()
+        return
+
+    ball = context.ball
+    target = _restart_pass_target(context, store)
+    if ball is not None and dist(pose.x, pose.y, ball.x, ball.y) > KICK_ENTER_M:
+        # Out of kick range: park just behind the ball on the pass line. The
+        # staging point has to be clamped inside the field, because a corner or
+        # the goal line pushes the ideal spot out of bounds and an unreachable
+        # target used to burn most of the 10 s restart window. Once the taker
+        # reaches this point it is inside kick range, so the next frame passes.
+        back = angle_to(target[0], target[1], ball.x, ball.y)
+        hold = clamp_inside_field(
+            context,
+            ball.x + math.cos(back) * RESTART_HOLD_BACK_M,
+            ball.y + math.sin(back) * RESTART_HOLD_BACK_M,
+            margin=RESTART_HOLD_MARGIN_M,
+        )
+        taker.action = "restart:taker_go"
+        taker.walk_to(hold)
+        return
+
+    taker.action = "restart:pass"
+    taker.kick(angle_to(pose.x, pose.y, *target), KICK_POWER_RESTART_PASS)
+
+
+def _nearest_spot(
+    players: list[Player], target: tuple[float, float],
+) -> Player | None:
+    """Return the player closest to a field position."""
+    candidates = [p for p in players if p.pose is not None]
+    if not candidates:
+        return None
+    return min(candidates, key=lambda p: dist(p.pose.x, p.pose.y, *target))
+
+
+# ======================================================================
+# READY: on-field formation before SET
+# ======================================================================
+
+
+def _act_ready(context: Context, players: list[Player]) -> None:
+    """Move each player to a ready position.
+
+    Slots are assigned by current position rather than by list index: when a
+    teammate is penalized or fallen, the remaining players keep the same roles
+    instead of stepping into each other's slots.
+    """
+    game = context.game
+    our_kickoff = game is not None and game.kicking_team == context.team_id
+    field = context.field
+    origin = own_goal(context)
+
+    # One keeper, then the closest outfield player to the kickoff mark, then the
+    # farthest one waits behind. This survives missing or penalized players.
+    ranked = sorted(
+        players,
+        key=lambda p: _player_dist_to_position(p, origin),
+    )
+    keeper = ranked[0] if ranked else None
+    rest = [p for p in ranked[1:]]
+
+    if our_kickoff:
+        circle_slot = (-max(0.0, field.circle_radius - CIRCLE_MARGIN_M), 0.0)
+        # P-01 asks everyone to stay in our own half; the taker waits on the
+        # circle edge on our side, just outside the line itself.
+        rear_slot = (-field.length / 2.0 + field.goal_area_length, 0.0)
+        wide_slot = (-1.0, field.circle_radius + 1.6)
+        if rest:
+            _ready_move(rest.pop(0), circle_slot)
+        if rest:
+            _ready_move(rest.pop(0), wide_slot)
+        _ready_move(rest.pop(0) if rest else None, rear_slot)
+    else:
+        # Outside the circle and inside our own half for the opponent kickoff.
+        outside_slot = (
+            -max(field.circle_radius, 0.0) - CIRCLE_MARGIN_M, 0.0,
+        )
+        rear_slot = (-field.length / 2.0 + field.goal_area_length, 0.0)
+        wide_slot = (-2.5, -field.width / 2.0 + 1.2)
+        if rest:
+            _ready_move(rest.pop(0), outside_slot)
+        if rest:
+            _ready_move(rest.pop(0), wide_slot)
+        _ready_move(rest.pop(0) if rest else None, rear_slot)
+
+    if keeper is not None:
+        keeper.action = "ready:keeper"
+        keeper.guard()
+
+
+def _ready_move(p: Player | None, target: tuple[float, float]) -> None:
+    """Walk a ready player to its slot without touching team roles."""
+    if p is None:
+        return
+    p.action = "ready"
+    p.walk_to(target, face=0.0, avoid_ball=True, avoid_robots=True)
+
+
+# ======================================================================
+# Match visualization: ball position and each player's distance to the ball
+# ======================================================================
+
+def _draw_teammate_marker(p: Player) -> None:
+    """Draw teammates in red, using cubes while kicking and spheres otherwise.
+
+    This runs for every player each frame regardless of phase, penalty, or
+    readiness. The label contains the player ID and current high-level action
+    (``p.action``), with ``[KICK]`` appended while kicking. Shape also indicates
+    whether the player is in the kicking state.
+    """
+    from .framework import debugdraw
+
+    pose = p.pose
+    if pose is None:
+        return
+    red = (1.0, 0.2, 0.2)
+    if p.is_kicking:
+        debugdraw.cube(pose.x, pose.y, rgb=red, scale=0.38, ns="teammate")
+    else:
+        debugdraw.point(pose.x, pose.y, rgb=red, scale=0.3, ns="teammate")
+    kick_tag = " [KICK]" if p.is_kicking else ""
+    label = f"{p.id}:{p.action}{kick_tag}"
+    debugdraw.text(pose.x, pose.y, label, rgb=(1.0, 0.9, 0.6), ns="teammate_id")
+
+
+def _analyze_and_draw(context: Context, players: list[Player], store) -> None:
+    """Calculate player-to-ball distances and draw them each frame.
+
+    This no longer depends on the analysis module; distances use the ball's
+    current position.
+    """
+    from .framework import debugdraw
+
+    ball = context.ball
+
+    # Nothing can be drawn when the ball is not visible.
+    if ball is None:
+        return
+
+    # 1. Draw the ball's current position as a green point.
+    debugdraw.point(ball.x, ball.y, rgb=(0.0, 1.0, 0.0), scale=0.2, ns="ball_current")
+
+    # 2. Draw distance labels: red for teammates and blue for opponents.
+    for p in players:
+        pose = p.pose
+        if pose is None:
+            continue
+        d = dist(pose.x, pose.y, ball.x, ball.y)
+        debugdraw.text(
+            pose.x + 0.3, pose.y - 0.3, f"{d:.1f}m",
+            rgb=(1.0, 0.6, 0.6), ns="dist_ours",
+        )
+    for r in context.opponents.values():
+        pose = r.pose
+        if pose is None:
+            continue
+        d = dist(pose.x, pose.y, ball.x, ball.y)
+        debugdraw.text(
+            pose.x + 0.3, pose.y - 0.3, f"{d:.1f}m",
+            rgb=(0.6, 0.6, 1.0), ns="dist_opp",
+        )
