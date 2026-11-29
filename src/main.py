@@ -126,6 +126,9 @@ class SoccerSimAgent(SoccerAgentMixin, AgentBase):
         store.normal_attacker = None  # Locked normal-play attacker
         store.normal_guard = None     # Locked normal-play guard
         store.roles = {}
+        store.defending = False
+        store.defense_clear_since = None
+        store.defense_presser = None
         store.opponent_carrier = None
         store.pass_plan = None
         store.pass_cooldown = 0.0
@@ -404,29 +407,78 @@ def _opponent_in_control(context, players, store):
     return nearest[1]
 
 
-def _defend_carrier(context, roles, opponent):
-    """Striker presses the goal-side outlet; midfielder covers the next line."""
+def _defense_needed(context, players, store, opponent):
+    """Keep defending through loose balls; leave only after sustained recovery."""
+    ball = context.ball
+    ours = min((_player_dist_to_ball(context,p) for p in players), default=math.inf)
+    theirs = min((dist(q.pose.x,q.pose.y,ball.x,ball.y)
+                  for q in context.opponents.values() if q.pose is not None), default=math.inf)
+    threat = opponent is not None or (ball.x < DEFENSE_ENTER_X and ours > DEFENSE_CONTROL_M)
+    recovered = opponent is None and ours < DEFENSE_CONTROL_M and theirs > ours+DEFENSE_RECOVERY_MARGIN_M
+    cleared = ball.x > DEFENSE_EXIT_X and opponent is None
+    if threat:
+        store.defending = True
+        store.defense_clear_since = None
+    elif store.defending:
+        if recovered or cleared:
+            if store.defense_clear_since is None:
+                store.defense_clear_since = context.now
+            if context.now-store.defense_clear_since >= DEFENSE_RECOVERY_S:
+                store.defending = False
+                store.defense_presser = None
+        else:
+            store.defense_clear_since = None
+    return store.defending
+
+
+def _defend_carrier(context, roles, opponent, store):
+    """Closest outfielder engages, second covers, keeper protects the goal."""
     ball = context.ball
     gx, gy = own_goal(context)
-    dx, dy = gx-opponent.pose.x, gy-opponent.pose.y
-    length = max(math.hypot(dx,dy), ROLE_MARGIN_M)
+    outfield = [p for role,p in roles.items() if role != "keeper"]
+    presser = _select_closest_attacker(context,outfield,store.defense_presser)
+    store.defense_presser = presser.id if presser is not None else None
+    pressure_origin = (ball.x,ball.y)
+    if opponent is not None:
+        pressure_origin = (opponent.pose.x,opponent.pose.y)
+    dx,dy = gx-pressure_origin[0],gy-pressure_origin[1]
+    length = max(math.hypot(dx,dy),ROLE_MARGIN_M)
     for role, player in roles.items():
         if role == "keeper":
             player.guard()
-            player.action = "keeper:defend"
-        elif role == "striker":
-            point = _role_point(context, role,
-                opponent.pose.x+dx/length*PRESS_STANDOFF_M,
-                opponent.pose.y+dy/length*PRESS_STANDOFF_M)
-            # Permit retreat into midfield for pressure, without entering our box.
-            point = (max(-context.field.length/2+context.field.penalty_area_length+ROLE_MARGIN_M,
-                         min(point[0], opponent.pose.x+dx/length*PRESS_STANDOFF_M)), point[1])
-            player.walk_to(point, face=angle_to(player.pose.x,player.pose.y,ball.x,ball.y), avoid_robots=True)
-            player.action = "striker:press"
+            player.action = "keeper:protect_goal"
+        elif player is presser:
+            if opponent is None and _player_dist_to_ball(context,player) < DEFENSE_CONTROL_M:
+                # Recover a loose ball and clear away from our goal, toward a
+                # wide outlet; never aim a defensive kick at our own goal.
+                target = clamp_inside_field(context, ball.x+DEFENSE_CLEAR_FORWARD_M,
+                    -ATTACK_WIDTH_M if ball.y >= 0 else ATTACK_WIDTH_M, margin=ROLE_MARGIN_M)
+                player.attack(target)
+                player.action = role+":recover_clear"
+            else:
+                offset = DEFENSE_TACKLE_OFFSET_M if _player_dist_to_ball(context,player) < DEFENSE_ENGAGE_M else PRESS_STANDOFF_M
+                point = clamp_inside_field(context,
+                    pressure_origin[0]+dx/length*offset,
+                    pressure_origin[1]+dy/length*offset, margin=ROLE_MARGIN_M)
+                player.walk_to(point, face=angle_to(player.pose.x,player.pose.y,ball.x,ball.y))
+                player.action = role+":press"
         else:
-            point = _role_point(context,role,ball.x-ROLE_SUPPORT_M,-ball.y*MIDFIELD_COVER_GAIN)
-            player.move_to_position(point)
-            player.action = "midfield:cover"
+            # Cover a dangerous receiver between ball and goal; otherwise cover
+            # the central second ball behind the presser. No attacking zone clamp.
+            threats = [q for q in context.opponents.values() if q.pose is not None
+                       and q is not opponent and q.pose.x < ball.x]
+            if threats:
+                mark = min(threats,key=lambda q:dist(q.pose.x,q.pose.y,gx,gy)).pose
+                mx,my = gx-mark.x,gy-mark.y
+                span = max(math.hypot(mx,my),ROLE_MARGIN_M)
+                point = (mark.x+mx/span*DEFENSE_MARK_M,mark.y+my/span*DEFENSE_MARK_M)
+            else:
+                point = (ball.x+dx/length*DEFENSE_COVER_M,
+                         ball.y+dy/length*DEFENSE_COVER_M)
+            if presser is not None and dist(*point,presser.pose.x,presser.pose.y) < SHAPE_MIN_SPACING_M:
+                point = (point[0],point[1]+(-DEFENSE_COVER_WIDTH_M if ball.y >= 0 else DEFENSE_COVER_WIDTH_M))
+            player.move_to_position(clamp_inside_field(context,*point,margin=ROLE_MARGIN_M))
+            player.action = role+":cover_receiver"
 
 
 def _act_normal(context: Context, players: list[Player], store) -> None:
@@ -440,11 +492,11 @@ def _act_normal(context: Context, players: list[Player], store) -> None:
             player.stop()
         return
     opponent = _opponent_in_control(context, players, store)
-    if opponent is not None:
+    if _defense_needed(context, players, store, opponent):
         store.pass_plan = None
         for player in players:
             player.release_kick()
-        _defend_carrier(context, roles, opponent)
+        _defend_carrier(context, roles, opponent, store)
         return
     # Only players whose role zone covers the ball may chase it. The striker
     # can press back into midfield, but never replaces the keeper in the box.
